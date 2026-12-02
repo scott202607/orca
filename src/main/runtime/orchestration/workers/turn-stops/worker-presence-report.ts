@@ -26,6 +26,7 @@ import {
 } from './worker-turn-stop-report'
 import { awaitsAPerson, isWorkerGone, isWorkerStartRest } from './worker-turn-stop-wording'
 import { startOutcomeReportIdFor } from './start-outcome-report'
+import { applySavedUsageLimit, type UsageLimitFacts } from './chat-worker-usage-limit-read'
 
 const LIVE_ATTACHMENT_STATES: readonly string[] = POTENTIALLY_LIVE_REMOTE_ATTACHMENT_STATES
 
@@ -136,7 +137,8 @@ export function observeWorker(
       fence: observation.fence,
       report: observation.unreported ? null : storedReport(rest, observation)
     }),
-    deps
+    deps,
+    rest.requestError?.usageLimit
   )
   // One report per approval: an approval already reported under another rest is in mail too.
   return (
@@ -153,12 +155,15 @@ export function observeWorker(
 export function reconsiderWorkerRest(
   db: OrchestrationDb,
   dispatchId: string,
-  deps: WorkerTurnStopReportDeps
+  deps: WorkerTurnStopReportDeps,
+  revalidated?: UsageLimitFacts | null
 ): boolean {
   const row = readWorkerPresence(db, dispatchId)
   // A gone report names how its Dispatch settled, so it is still owed once the Dispatch closed.
   const target = row?.report ? currentWorkerTarget(db, dispatchId, row.presence === 'gone') : null
-  return row && target ? reconcileWorkerReport(db, target, { ...row, changed: false }, deps) : false
+  return row && target
+    ? reconcileWorkerReport(db, target, { ...row, changed: false }, deps, revalidated)
+    : false
 }
 
 /** A worker's wait for mail that ended empty no longer holds back its rest. */
@@ -240,7 +245,8 @@ function reconcileWorkerReport(
   db: OrchestrationDb,
   target: WorkerTurnStopDispatch,
   row: WorkerPresenceRow & { changed: boolean },
-  deps: WorkerTurnStopReportDeps
+  deps: WorkerTurnStopReportDeps,
+  revalidated?: UsageLimitFacts | null
 ): boolean {
   const dispatchId = workerTurnStopDispatchId(target)
   const keep = () => (row.changed && writeWorkerPresence(db, dispatchId, row), false)
@@ -257,11 +263,15 @@ function reconcileWorkerReport(
   ) {
     return keep()
   }
-  const rest = parseRest(row.report)
-  if (!rest) {
+  const parsed = parseRest(row.report)
+  if (!parsed) {
     writeWorkerPresence(db, dispatchId, decided(undefined))
     return false
   }
+  const rest = applySavedUsageLimit(
+    parsed,
+    revalidated === undefined && !row.changed ? null : revalidated
+  )
   if (!isWorkerGone(rest.reason) && db.isWorkerStopRequested(dispatchId)) {
     return keep()
   }
